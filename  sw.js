@@ -1,4 +1,4 @@
-const CACHE_NAME = "creamlife-oya-cache-v1";
+const CACHE_NAME = "creamlife-oya-cache-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -8,7 +8,12 @@ const APP_SHELL = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // 1ファイル失敗しても他をキャッシュできるように個別登録
+      await Promise.allSettled(
+        APP_SHELL.map((asset) => cache.add(asset).catch(() => null))
+      );
+    })
   );
   self.skipWaiting();
 });
@@ -26,6 +31,12 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -35,18 +46,34 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(req);
+      const cached =
+        (await cache.match(req)) ||
+        (await cache.match(req, { ignoreSearch: true })) ||
+        (req.mode === "navigate"
+          ? await cache.match("./index.html", { ignoreSearch: true })
+          : null);
+
       const networkFetch = fetch(req)
         .then((res) => {
           if (res && res.status === 200) {
-            cache.put(req, res.clone());
+            cache.put(req, res.clone()).catch(() => {});
+            if (req.mode === "navigate") {
+              cache.put("./index.html", res.clone()).catch(() => {});
+            }
           }
           return res;
         })
         .catch(() => null);
 
+      if (cached) {
+        // 通信制限中はキャッシュを即返し、裏更新は握りつぶす
+        event.waitUntil(networkFetch);
+        return cached;
+      }
+
+      const netRes = await networkFetch;
       return (
-        cached || (await networkFetch) || (await cache.match("./index.html"))
+        netRes || (await cache.match("./index.html", { ignoreSearch: true }))
       );
     })
   );
